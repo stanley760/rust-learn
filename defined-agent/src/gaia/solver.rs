@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use async_openai::types::chat::{
     ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
     CreateChatCompletionRequestArgs, FinishReason, ResponseFormat, ResponseFormatJsonSchema,
 };
 use backon::{ExponentialBuilder, Retryable};
 
-use crate::gaia::model::GaiaOutput;
+use crate::{gaia::model::GaiaOutput, llm::agent::Agent, tools::ToolBox};
 
 /// 结构化输出的请求方式。
 ///
@@ -44,6 +46,17 @@ pub async fn solve_problem_with_retry(
     let op = || async { solve_problem(model, system, prompt).await };
     op.retry(ExponentialBuilder::default().with_max_times(3))
         .await
+}
+
+pub async fn solve_problem_with_retry_in_tool(
+    model: &str,
+    system: &str,
+    prompt: &str,
+    toolbox: Arc<ToolBox>
+) -> anyhow::Result<GaiaOutput> {
+    let agent = Agent::new(model, Some(system), &toolbox).with_max_steps(15);
+    let result = agent.run::<GaiaOutput>(prompt).await?;
+    Ok(result.output)
 }
 
 async fn solve_problem(model: &str, system: &str, prompt: &str) -> anyhow::Result<GaiaOutput> {

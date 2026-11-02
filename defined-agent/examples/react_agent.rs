@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
     let model = std::env::var("OPENAI_MODEL")?;
 
     let agent = Agent::new(&model, Some(&instructions), &toolbox);
-    let result = agent.run(
+    let result = agent.run::<String>(
         r"我想买一台 PS5pro。
         请帮我做一个购买分析：
         1. 使用搜索工具查询目前 PS5pro 的价格。

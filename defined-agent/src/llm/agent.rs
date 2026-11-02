@@ -1,16 +1,18 @@
 
 use async_openai::types::chat::{
-    ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessageArgs, ChatCompletionTools, CreateChatCompletionRequestArgs, FunctionCall,
+    ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls, ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestToolMessageArgs, ChatCompletionRequestUserMessageArgs, ChatCompletionTool, ChatCompletionToolChoiceOption, ChatCompletionTools, CreateChatCompletionRequestArgs, FunctionCall, FunctionObjectArgs, ToolChoiceOptions,
 };
+use backon::{ExponentialBuilder, Retryable};
 use crate::{
     llm::{ContentItem, Event, ExecutionContext, content::ToolResultStatus}, tools::ToolBox,
 };
 
 #[derive(Debug)]
-pub struct AgentResult {
-    pub output: String,
+pub struct AgentResult<T> {
+    pub output: T,
     pub context: ExecutionContext,
 }
+
 
 /// Orchestrator: create an ExecutorContext, and drive a loop of think-act,
 /// Util getting the final answer, or over the max step to focus stop the program.
@@ -37,7 +39,9 @@ impl<'a> Agent<'a> {
         self
     }
 
-    pub async fn run(&self, user_prompt: &str) -> anyhow::Result<AgentResult> {
+    pub async fn run<T>(&self, user_prompt: &str) -> anyhow::Result<AgentResult<T>>
+        where 
+            T: schemars::JsonSchema + serde::de::DeserializeOwned {
         let mut context = ExecutionContext::new();
 
         context.add_event(Event::new(
@@ -50,7 +54,7 @@ impl<'a> Agent<'a> {
         ));
         let client = async_openai::Client::new();
         // get all tool definitions.
-        let tool_definitions: Vec<ChatCompletionTools> = self
+        let mut tool_definitions: Vec<ChatCompletionTools> = self
             .toolbox
             .values()
             .filter_map(|t| match t.definition() {
@@ -61,7 +65,7 @@ impl<'a> Agent<'a> {
                 }
             })
             .collect();
-
+        tool_definitions.push(final_answer_tool_definiton::<T>()?);
         loop {
             if context.current_step >= self.max_steps {
                 anyhow::bail!(
@@ -76,11 +80,23 @@ impl<'a> Agent<'a> {
                 .model(self.model)
                 .messages(messages)
                 .tools(tool_definitions.clone())
+                .tool_choice(ChatCompletionToolChoiceOption::Mode (
+                    ToolChoiceOptions::Required,
+                ))
                 .max_tokens(2048u32)
                 .build()?;
 
-            let response = client.chat().create(request).await?;
-            
+            let response = (|| async { client.chat().create(request.clone()).await })
+                .retry(ExponentialBuilder::default().with_max_times(3))
+                .await?;
+            if let Some(usage) = &response.usage {
+                context.usage.add(
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
+                );
+            }
+
             let message = response
                 .choices
                 .into_iter()
@@ -88,22 +104,40 @@ impl<'a> Agent<'a> {
                 .ok_or_else(|| anyhow::anyhow!("No choices in response"))?
                 .message;
 
-            if let Some(tool_calls) = message.tool_calls {
-                self.record_tool_calls(&mut context, &tool_calls);
-                self.execute_tool_calls(&mut context, &tool_calls).await;
-            } else {
-                let content = message
-                    .content
-                    .ok_or_else(|| anyhow::anyhow!("no content in response."))?;
+            let tool_calls = message.tool_calls.ok_or_else(|| {
+                anyhow::anyhow!("Model returned no tool call despite tool_choice = required")
+            })?;
+
+            self.record_tool_calls(&mut context, &tool_calls);
+            
+            let final_call = tool_calls.iter().find_map(|tool_call| match tool_call {
+                ChatCompletionMessageToolCalls::Function(f)
+                if f.function.name == "final_answer"  => {
+                    Some(f)
+                }
+                _ => None,
+            });
+
+            if let Some(final_call) = final_call {
+                let raw_args = final_call.function.arguments.clone();
+                let parsed: T = serde_json::from_str(&raw_args)?;
+
                 context.add_event(Event::new(
                     context.execution_id.clone(), 
-                    "agent", 
-                    vec![ContentItem::Message {
-                         role: "assiant".to_string(), 
-                         content: content.clone(),
-                         }]
+                    "tool", 
+                    vec![ContentItem::ToolResult {
+                        tool_call_id: final_call.id.clone(),
+                        name: "final_answer".to_string(),
+                        status: ToolResultStatus::Success,
+                        content: raw_args.clone(),
+                    }],
                 ));
+                context.final_result= Some(raw_args);
+
+                return Ok(AgentResult { output: parsed, context })
             }
+            self.execute_tool_calls(&mut context, &tool_calls).await;
+            
             context.increment_step();
         }
         
@@ -261,4 +295,22 @@ impl<'a> Agent<'a> {
             "tool", 
         result_item));
     }
+}
+
+
+fn final_answer_tool_definiton<T: schemars::JsonSchema>() -> anyhow::Result<ChatCompletionTools> {
+    let schema = schemars::schema_for!(T);
+    let schema_json = serde_json::to_value(&schema)?;
+
+    let function = FunctionObjectArgs::default()
+        .name("final_answer")
+        .description("Return the final structured answer matching the required schema.")
+        .parameters(schema_json)
+        .build()
+        .map_err(|e|anyhow::anyhow!("Failed to build final_answer tool definition: {e}"))?;
+
+    Ok(ChatCompletionTools::Function(ChatCompletionTool {
+        function,
+    }))
+
 }

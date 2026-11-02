@@ -3,6 +3,21 @@ use serde_json::Value;
 use uuid::Uuid;
 use crate::llm::event::Event;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, prompt_tokens: u32, completion_tokens: u32, total_tokens: u32) {
+        self.prompt_tokens += prompt_tokens;
+        self.completion_tokens += completion_tokens;
+        self.total_tokens += total_tokens;
+    }
+}
+
 /// all methods which is think / act / build_message that 
 /// only receive this one, not to assemble some parameters.  
 #[derive(Debug)]
@@ -12,6 +27,7 @@ pub struct ExecutionContext {
     pub current_step: u32,
     pub state: HashMap<String, Value>,
     pub final_result: Option<String>,
+    pub usage: TokenUsage,
 }
 
 impl ExecutionContext {
@@ -22,6 +38,7 @@ impl ExecutionContext {
             current_step: 0, 
             state: HashMap::new(), 
             final_result: None, 
+            usage: TokenUsage::default(),
         }
     }
 

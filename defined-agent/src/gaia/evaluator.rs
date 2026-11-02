@@ -1,4 +1,6 @@
-use crate::gaia::{model::{GaiaEvalResponse, GaiaRow}, solver::solve_problem_with_retry};
+use std::sync::Arc;
+
+use crate::{gaia::{model::{GaiaEvalResponse, GaiaRow}, solver::{solve_problem_with_retry, solve_problem_with_retry_in_tool}}, tools::ToolBox};
 
 
 
@@ -12,9 +14,22 @@ If you are asked for a string, don't use articles, neither abbreviations (e.g., 
 If you are asked for a comma-separated list, apply the above rules depending on whether the element is a number or a string."#;
 
 
+pub async fn evaluate_gaia_with_tool (
+    problem: GaiaRow,
+    model: &str,
+    toolbox: Arc<ToolBox>,
+) -> GaiaEvalResponse {
+    let result = solve_problem_with_retry_in_tool(model, GAIA_PROMPT, &problem.question, toolbox).await;
+    fun_name(problem, model, result)
+}
+
 pub async fn evaluate_gaia(problem: GaiaRow, model: &str) -> GaiaEvalResponse {
     let result = solve_problem_with_retry(model, GAIA_PROMPT, &problem.question).await;
 
+    fun_name(problem, model, result)
+}
+
+fn fun_name(problem: GaiaRow, model: &str, result: Result<super::model::GaiaOutput, anyhow::Error>) -> GaiaEvalResponse {
     match result {
         Ok(output) => GaiaEvalResponse { 
             task_id: problem.task_id, 

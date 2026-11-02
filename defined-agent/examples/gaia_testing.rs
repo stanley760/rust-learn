@@ -1,8 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
-use defined_agent::gaia::{
-    dataset::load_gaia_level1, evaluator::evaluate_gaia, model::GaiaEvalResponse,
-};
+use defined_agent::{gaia::{
+    dataset::load_gaia_level1, evaluator::{evaluate_gaia, evaluate_gaia_with_tool}, model::GaiaEvalResponse,
+}, tools::build_toolbox};
 use tokio::{sync::Mutex, task::JoinSet};
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
@@ -47,7 +47,9 @@ fn models() -> Vec<String> {
 
 pub async fn gaia_level1_experiment() -> anyhow::Result<()> {
     let problems = load_gaia_level1().await?;
+    let toolbox = Arc::new(build_toolbox());
     let models = models();
+    
     tracing::info!(
         "开始评测：{} 道题 × {} 个模型",
         problems.len(),
@@ -63,6 +65,19 @@ pub async fn gaia_level1_experiment() -> anyhow::Result<()> {
             set.spawn(async move {
                 let guard = lock.lock().await;
                 let eval = evaluate_gaia(problem, &model).await;
+                drop(guard);
+                Ok::<_, anyhow::Error>(eval)
+            });
+        }
+
+        for problem in problems.iter() {
+            let lock = Arc::new(Mutex::new(()));
+            let problem = problem.clone();
+            let model = model.to_owned();
+            let toolbox = toolbox.clone();
+            set.spawn(async move {
+                let guard = lock.lock().await;
+                let eval = evaluate_gaia_with_tool(problem, &model, toolbox).await;
                 drop(guard);
                 Ok::<_, anyhow::Error>(eval)
             });
