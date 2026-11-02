@@ -8,7 +8,67 @@ use std::time::Duration;
 
 use crate::gaia::model::{AnnotatorMetadata, GaiaRow};
 
-/// HuggingFace 数据集端点。
+/// GAIA 数据集的下载来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatasetSource {
+    /// 魔搭 ModelScope（默认）。
+    ///
+    /// `gaia-benchmark/GAIA` 已完整镜像了 HF 上的全部文件（含 level1/2/3
+    /// 元数据与 2023/validation 附件），且**不需要 token**，国内直连稳定。
+    ModelScope,
+
+    /// HuggingFace 官方仓库。
+    ///
+    /// 该仓库是 gated 数据集，必须携带已授权的 `HF_TOKEN`；国内网络下
+    /// 官方域名常不可达，只能配 `HF_ENDPOINT=https://hf-mirror.com` 走镜像。
+    HuggingFace,
+}
+
+impl DatasetSource {
+    /// 从环境变量 `GAIA_DATASET_SOURCE` 解析数据源。
+    ///
+    /// 取值 `modelscope`（默认）/ `hf`；未设置或无法识别时都回退到魔搭。
+    pub fn from_env() -> Self {
+        match std::env::var("GAIA_DATASET_SOURCE")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "hf" | "huggingface" => Self::HuggingFace,
+            _ => Self::ModelScope,
+        }
+    }
+
+    /// 该来源的展示名，用于日志。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ModelScope => "魔搭 ModelScope",
+            Self::HuggingFace => "HuggingFace",
+        }
+    }
+}
+
+/// GAIA 元数据 parquet 在仓库中的相对路径。
+const METADATA_PATH: &str = "2023/validation/metadata.level1.parquet";
+
+/// 魔搭端点。国内直连，无需改动。
+fn modelscope_endpoint() -> String {
+    std::env::var("MODELSCOPE_ENDPOINT")
+        .unwrap_or_else(|_| "https://modelscope.cn".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 魔搭上的 GAIA 数据集仓库（namespace/name）。
+fn modelscope_repo() -> String {
+    std::env::var("GAIA_MODELSCOPE_REPO")
+        .unwrap_or_else(|_| "gaia-benchmark/GAIA".to_string())
+        .trim_matches('/')
+        .to_string()
+}
+
+/// HuggingFace 端点。
 ///
 /// 默认走国内可直连的 hf-mirror；官方域名在部分网络环境下不可达，
 /// 可用环境变量 `HF_ENDPOINT` 覆盖（如 `https://huggingface.co`）。
@@ -19,27 +79,62 @@ fn hf_endpoint() -> String {
         .to_string()
 }
 
-/// GAIA 元数据 parquet 的仓库路径。
+/// 拼出数据集内某个文件的下载地址。
 ///
-/// 该仓库为 gated 数据集，需带 `HF_TOKEN` 访问；授权为 `auto`，通过后即可下载。
-const METADATA_PATH: &str = "2023/validation/metadata.level1.parquet";
+/// `path` 是仓库内相对路径，例如 `2023/validation/metadata.level1.parquet`。
+pub fn file_url(source: DatasetSource, path: &str) -> String {
+    match source {
+        DatasetSource::ModelScope => format!(
+            "{}/datasets/{}/resolve/master/{path}",
+            modelscope_endpoint(),
+            modelscope_repo()
+        ),
+        DatasetSource::HuggingFace => format!(
+            "{}/datasets/gaia-benchmark/GAIA/resolve/main/{path}",
+            hf_endpoint()
+        ),
+    }
+}
 
 /// 读取 GAIA Level 1 验证集。
 ///
-/// 直接下载仓库中的 parquet 并解析，不依赖 HuggingFace 的 datasets-server
-/// 服务（该服务在国内网络下通常不可达）。
+/// 默认从魔搭 ModelScope 下载（免鉴权、国内直连）；把环境变量
+/// `GAIA_DATASET_SOURCE` 设为 `hf` 则改用 HuggingFace。
+///
+/// 两种来源都直接下载仓库中的 parquet 并解析，不依赖 HuggingFace 的
+/// datasets-server 服务（该服务在国内网络下通常不可达）。
 pub async fn load_gaia_level1() -> anyhow::Result<Vec<GaiaRow>> {
-    let token = std::env::var("HF_TOKEN").context("HF_TOKEN not found")?;
-    let url = format!(
-        "{}/datasets/gaia-benchmark/GAIA/resolve/main/{METADATA_PATH}",
-        hf_endpoint()
-    );
+    let source = DatasetSource::from_env();
+    let url = file_url(source, METADATA_PATH);
 
-    // 镜像站点偶有连接中断，重试若干次。
+    // 魔搭公开数据集无需 token；HF 的 gated 数据集必须带 token。
+    let token = match source {
+        DatasetSource::ModelScope => std::env::var("MODELSCOPE_ACCESS_TOKEN").ok(),
+        DatasetSource::HuggingFace => Some(
+            std::env::var("HF_TOKEN").context("HF_TOKEN not found（使用 hf 数据源时必填）")?,
+        ),
+    };
+
+    tracing::info!("从{} 下载 GAIA Level 1 元数据：{url}", source.label());
+
+    let bytes = download(url, token).await?;
+    parse_gaia_parquet(&bytes)
+}
+
+/// 魔搭 CDN 会拒绝空 User-Agent 的请求（返回 403），必须显式带上。
+const USER_AGENT: &str = "defined-agent/0.1 (GAIA dataset loader)";
+
+/// 下载文件内容，失败时指数退避重试。
+async fn download(url: String, token: Option<String>) -> anyhow::Result<Bytes> {
     let op = || async {
-        reqwest::Client::new()
+        let mut request = reqwest::Client::new()
             .get(&url)
-            .bearer_auth(&token)
+            .header(reqwest::header::USER_AGENT, USER_AGENT);
+        if let Some(token) = token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+
+        request
             .send()
             .await
             .with_context(|| format!("failed to request {url}"))?
@@ -50,19 +145,16 @@ pub async fn load_gaia_level1() -> anyhow::Result<Vec<GaiaRow>> {
             .context("failed to read GAIA metadata body")
     };
 
-    let bytes = op
-        .retry(
-            ExponentialBuilder::default()
-                .with_min_delay(Duration::from_millis(500))
-                .with_max_times(3)
-                .with_jitter(),
-        )
-        .notify(|err: &anyhow::Error, dur: Duration| {
-            tracing::warn!("下载 GAIA 数据集失败({err:#})，{dur:?} 后重试");
-        })
-        .await?;
-
-    parse_gaia_parquet(&bytes)
+    op.retry(
+        ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(500))
+            .with_max_times(3)
+            .with_jitter(),
+    )
+    .notify(|err: &anyhow::Error, dur: Duration| {
+        tracing::warn!("下载 GAIA 数据集失败({err:#})，{dur:?} 后重试");
+    })
+    .await
 }
 
 /// 解析 GAIA 元数据 parquet。
@@ -153,5 +245,46 @@ fn metadata_at(metadata: &StructArray, row: usize) -> AnnotatorMetadata {
         how_long_did_this_take: field("How long did this take?"),
         tools: field("Tools"),
         number_of_tools: field("Number of tools"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 未设置环境变量时默认走魔搭。
+    #[test]
+    fn defaults_to_modelscope() {
+        assert_eq!(DatasetSource::from_env(), DatasetSource::ModelScope);
+    }
+
+    /// 魔搭的下载地址应指向 resolve 接口。
+    #[test]
+    fn builds_modelscope_url() {
+        let url = file_url(DatasetSource::ModelScope, METADATA_PATH);
+        assert_eq!(
+            url,
+            "https://modelscope.cn/datasets/gaia-benchmark/GAIA/resolve/master/2023/validation/metadata.level1.parquet"
+        );
+    }
+
+    /// HF 的下载地址应指向官方仓库的 resolve 接口。
+    #[test]
+    fn builds_huggingface_url() {
+        let url = file_url(DatasetSource::HuggingFace, METADATA_PATH);
+        assert_eq!(
+            url,
+            "https://hf-mirror.com/datasets/gaia-benchmark/GAIA/resolve/main/2023/validation/metadata.level1.parquet"
+        );
+    }
+
+    /// 附件同样走 resolve 接口，路径原样拼接。
+    #[test]
+    fn builds_attachment_url() {
+        let url = file_url(
+            DatasetSource::ModelScope,
+            "2023/validation/076c8171-9b3b-49b9-a477-244d2a532826.xlsx",
+        );
+        assert!(url.ends_with("/resolve/master/2023/validation/076c8171-9b3b-49b9-a477-244d2a532826.xlsx"));
     }
 }
