@@ -8,6 +8,12 @@ impl HelloMacro for Pancakes {
     }
 }
 
+macro_rules! S {
+    ($e:expr) => {String::from($e)};
+}
+
 fn main() {
     Pancakes::hello_macro();
+    let world = S!("World");
+    println!("Hello, {}!", world);
 }
