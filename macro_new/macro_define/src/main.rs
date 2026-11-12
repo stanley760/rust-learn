@@ -9,5 +9,5 @@ use macro_define::vec_strs;
 fn main() {
     let strs: Vec<String> = vec_strs!("Hello", ",", "world", "!");
     // println! 的第一个参数必须是格式字符串字面量，宏的展开结果要放在格式串之后。
-    println!("{:?}", strs);
+    println!("{:?}", strs.join(""));
 }
