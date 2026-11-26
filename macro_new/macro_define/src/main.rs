@@ -10,4 +10,11 @@ fn main() {
     let strs: Vec<String> = vec_strs!("Hello", ",", "world", "!");
     // println! 的第一个参数必须是格式字符串字面量，宏的展开结果要放在格式串之后。
     println!("{:?}", strs.join(""));
+    let fw = first_two(&strs);
+    println!("{:?}", fw);
+}
+
+
+fn first_two(values: &[String]) -> &[String] {
+    values.get(..2).unwrap_or(values)
 }
